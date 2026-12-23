@@ -62,6 +62,29 @@ const callSchema = new mongoose.Schema({
     durationMs: { type: Number, default: 0 },
     uploadedAt: { type: Date, default: null }
   },
+  /**
+   * Estado de la llamada en Cloudflare Realtime SFU:
+   * sesiones activas (ciudadano, operador, oficial, bot de locuciones) para conferencia,
+   * reconexión sin corte y transferencia cálida.
+   */
+  sfu: {
+    appId: { type: String, default: '' },
+    systemSessionId: { type: String, default: '' },
+    systemTrackName: { type: String, default: 'system-audio' },
+    participants: [
+      {
+        _id: false,
+        role: { type: String, enum: ['citizen', 'operator', 'officer'], required: true },
+        socketId: { type: String, default: '' },
+        userId: { type: String, default: '' },
+        displayName: { type: String, default: '' },
+        sessionId: { type: String, default: '' },
+        trackName: { type: String, default: 'audio' },
+        joinedAt: { type: Date, default: Date.now },
+        leftAt: { type: Date, default: null }
+      }
+    ]
+  },
   endedBy: { type: String, enum: ['agent', 'customer', 'system', ''], default: '' }
 }, {
   timestamps: true

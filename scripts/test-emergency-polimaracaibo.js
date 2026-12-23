@@ -155,6 +155,73 @@ const smServer = http.createServer((req, res) => {
   return send(404, {});
 });
 
+const SFU_PORT = 4102;
+const MEDIA_PORT = 4103;
+const MEDIA_SECRET = 'media-secret-test';
+let sfuSeq = 1;
+const sfuEvents = { sessions: 0, publishes: 0, subscribes: 0, renegotiates: 0, finalized: 0 };
+
+const sfuMockServer = http.createServer(async (req, res) => {
+  let raw = '';
+  for await (const chunk of req) raw += chunk;
+  const body = raw ? JSON.parse(raw) : {};
+  const send = (code, data) => {
+    res.writeHead(code, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(data));
+  };
+  if (req.method === 'POST' && /\/sessions\/new/.test(req.url)) {
+    sfuEvents.sessions++;
+    return send(201, { sessionId: `sfu-sess-${sfuSeq++}` });
+  }
+  if (req.method === 'POST' && /\/tracks\/new/.test(req.url)) {
+    const isLocal = body?.tracks?.[0]?.location === 'local';
+    if (isLocal) {
+      sfuEvents.publishes++;
+      return send(200, { sessionDescription: { type: 'answer', sdp: 'v=0-sfu-answer' }, tracks: body.tracks });
+    }
+    sfuEvents.subscribes++;
+    return send(200, {
+      requiresImmediateRenegotiation: true,
+      sessionDescription: { type: 'offer', sdp: 'v=0-sfu-reneg-offer' },
+      tracks: body.tracks
+    });
+  }
+  if (req.method === 'PUT' && /\/renegotiate/.test(req.url)) {
+    sfuEvents.renegotiates++;
+    return send(200, { ok: true });
+  }
+  if (req.method === 'POST' && /\/adapters\/websocket\/new/.test(req.url)) {
+    return send(200, { tracks: [{ sessionId: `sfu-ws-${sfuSeq++}`, trackName: body?.tracks?.[0]?.trackName || 'system-audio' }] });
+  }
+  return send(200, { ok: true });
+});
+
+const mediaMockServer = http.createServer(async (req, res) => {
+  let raw = '';
+  for await (const chunk of req) raw += chunk;
+  const send = (code, data) => {
+    res.writeHead(code, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(data));
+  };
+  if (/\/control\/play/.test(req.url)) {
+    return send(200, { ok: true, durationMs: 200 });
+  }
+  if (/\/control\/finalize/.test(req.url)) {
+    sfuEvents.finalized++;
+    return send(200, {
+      ok: true,
+      saved: true,
+      storage: 'r2',
+      bucket: 'maracaibo',
+      key: 'llamadas/2026/12/pm_ticket_1/test.wav',
+      mimeType: 'audio/wav',
+      sizeBytes: 64000,
+      durationMs: 1000
+    });
+  }
+  return send(200, { ok: true });
+});
+
 async function waitForHealth(url) {
   for (let i = 0; i < 60; i++) {
     try {
@@ -189,6 +256,8 @@ async function run() {
   const mongod = await MongoMemoryServer.create();
   await new Promise((r) => ticketsServer.listen(TICKETS_PORT, '127.0.0.1', r));
   await new Promise((r) => smServer.listen(SM_PORT, '127.0.0.1', r));
+  await new Promise((r) => sfuMockServer.listen(SFU_PORT, '127.0.0.1', r));
+  await new Promise((r) => mediaMockServer.listen(MEDIA_PORT, '127.0.0.1', r));
 
   const proc = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
     cwd: path.resolve(__dirname, '..'),
@@ -211,7 +280,12 @@ async function run() {
       CALLS_PUSH_URL: `http://127.0.0.1:${SM_PORT}/api/calls/push`,
       CALLS_PUSH_KEY: 'push-key-test',
       AGENT_TOKEN_SECRET: AGENT_SECRET,
-      CLIENT_TOKEN_SECRET: ''
+      CLIENT_TOKEN_SECRET: '',
+      CLOUDFLARE_SFU_BASE_URL: `http://127.0.0.1:${SFU_PORT}/v1`,
+      CLOUDFLARE_SFU_APP_ID: 'sfu-app-test',
+      CLOUDFLARE_SFU_APP_SECRET: 'sfu-secret-test',
+      CALL_MEDIA_ENGINE_URL: `http://127.0.0.1:${MEDIA_PORT}`,
+      MEDIA_ENGINE_SECRET: MEDIA_SECRET
     },
     stdio: ['ignore', 'pipe', 'pipe']
   });
@@ -271,6 +345,10 @@ async function run() {
     const dialAck = await citSocket.emitWithAck('call_dial', { callId });
     assert.strictEqual(dialAck.success, true);
     assert.strictEqual(dialAck.operatorsOnline, 2);
+    assert.strictEqual(
+      dialAck.waitAudioUrl,
+      `http://127.0.0.1:${TICKETS_PORT}/sounds/espera-llamada-polimaracaibo.m4a`
+    );
 
     const [inc1, inc2] = await Promise.all([incomingP1, incomingP2]);
     assert.strictEqual(inc1.callId, callId);
@@ -296,15 +374,33 @@ async function run() {
     assert.strictEqual(silenced.d.callId, callId);
     ok('claim atómico: exactamente 1 operador contesta y el otro se silencia');
 
-    // 5. Señalización WebRTC bidireccional (Offer ciudadano → operador, Answer operador → ciudadano)
-    const offerAtOp = onceEvent(winner, 'call_signal');
-    citSocket.emit('call_signal', { callId, data: { type: 'offer', sdp: 'v=0-offer' } });
-    assert.strictEqual((await offerAtOp).data.sdp, 'v=0-offer');
+    // 5. Publicación en Cloudflare Realtime SFU + renegociación + callback notice_done
+    const citPub = await citSocket.emitWithAck('call_sfu_publish', { callId, sdp: 'v=0-cit-offer', mid: '0' });
+    assert.strictEqual(citPub.success, true);
+    assert.strictEqual(citPub.sdp, 'v=0-sfu-answer');
 
-    const answerAtCit = onceEvent(citSocket, 'call_signal');
-    winner.emit('call_signal', { callId, data: { type: 'answer', sdp: 'v=0-answer' } });
-    assert.strictEqual((await answerAtCit).data.sdp, 'v=0-answer');
-    ok('señalización WebRTC bidireccional operativa');
+    const opPub = await winner.emitWithAck('call_sfu_publish', { callId, sdp: 'v=0-op-offer', mid: '0' });
+    assert.strictEqual(opPub.success, true);
+    assert.strictEqual(opPub.sdp, 'v=0-sfu-answer');
+
+    // Simular fin del saludo server-side (`notice_done`) -> ambos reciben renegociación SFU para cruzarse audio
+    const renegAtCit = onceEvent(citSocket, 'call_sfu_renegotiate');
+    const renegAtOp = onceEvent(winner, 'call_sfu_renegotiate');
+    const mediaEvtRes = await reqJson(`${BASE}/api/integrations/calls/${callId}/media-event`, {
+      method: 'POST',
+      headers: { 'x-media-engine-secret': MEDIA_SECRET },
+      body: { event: 'notice_done' }
+    });
+    assert.strictEqual(mediaEvtRes.status, 200);
+    const [rCit, rOp] = await Promise.all([renegAtCit, renegAtOp]);
+    assert.strictEqual(rCit.sdp, 'v=0-sfu-reneg-offer');
+    assert.strictEqual(rOp.sdp, 'v=0-sfu-reneg-offer');
+
+    const ansCit = await citSocket.emitWithAck('call_sfu_answer', { callId, sessionId: rCit.sessionId, sdp: 'v=0-cit-ans' });
+    const ansOp = await winner.emitWithAck('call_sfu_answer', { callId, sessionId: rOp.sessionId, sdp: 'v=0-op-ans' });
+    assert.strictEqual(ansCit.success, true);
+    assert.strictEqual(ansOp.success, true);
+    ok('Cloudflare Realtime SFU: publicación, aviso server-side y renegociación bidireccional operativos');
 
     // 6. Live GPS breadcrumb durante la llamada
     const locUpdate = onceEvent(winner, 'call_location_updated');
@@ -313,9 +409,12 @@ async function run() {
     assert.strictEqual(locEvt.location.lat, 10.67);
     ok('actualización GPS en vivo durante la llamada');
 
-    // Colgar llamada SOS
+    // Colgar llamada SOS (PM: sin despedida, finaliza grabación en R2)
     const endAck = await winner.emitWithAck('call_end', { callId });
     assert.strictEqual(endAck.success, true);
+    await new Promise((r) => setTimeout(r, 150));
+    assert.ok(sfuEvents.finalized >= 1, 'call-media-engine debe finalizar y guardar grabación R2');
+    ok('grabación Dual-Channel finalizada automáticamente en servidor al colgar');
 
     // 7. Seguridad de pasarela POLICE: ciudadano común recibe 403
     const forbiddenRes = await reqJson(`${BASE}/api/integrations/police/cases`, {
@@ -358,6 +457,8 @@ async function run() {
     proc.kill('SIGTERM');
     ticketsServer.close();
     smServer.close();
+    sfuMockServer.close();
+    mediaMockServer.close();
     await mongod.stop();
   }
 }

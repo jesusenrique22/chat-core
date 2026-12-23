@@ -19,6 +19,16 @@ const { DELIVERY_CHANNELS, findConversationByTicketId, recordMessage } = require
 const { badRequest, conflict, notFound, publicMessage } = require('./errors');
 const { asString, asObjectId, safeAck } = require('./validate');
 const { getSalaRoom } = require('./socketRooms');
+const { sosWaitAudioUrl } = require('./ticketsClient');
+const { getSfuConfig, getMediaEngineConfig } = require('./cloudflareSfu');
+const {
+  publishParticipant,
+  submitRenegotiateAnswer,
+  removeParticipant,
+  endCallWithOptionalFarewell,
+  handleMediaEngineEvent,
+  finalizeCallMedia,
+} = require('./sfuCallCoordinator');
 const logger = require('./logger');
 
 const RING_TIMEOUT_MS = Number(process.env.CALL_RING_TIMEOUT_MS) || 45_000;
@@ -254,6 +264,7 @@ async function finishCall(io, callId, { from, status, reason, endedBy, filter = 
 
   void logCallInChat(call, io);
   void pushCallEnd(call._id).catch(() => {});
+  void finalizeCallMedia(call).catch(() => {});
   return call;
 }
 
@@ -413,16 +424,6 @@ function callIdsOf(socket) {
   return [...socket.rooms].filter((r) => r.startsWith('call-')).map((r) => r.slice(5));
 }
 
-/** Reenvía offer/answer/candidate al otro lado. Solo quien está en la sala de la llamada. */
-function relaySignal(socket, io, targetNamespace, data) {
-  const callId = asObjectId(data?.callId);
-  if (!callId || !socket.rooms.has(callRoom(callId))) return;
-  const signal = data?.data;
-  if (!signal || typeof signal !== 'object') return;
-  if (Buffer.byteLength(JSON.stringify(signal)) > MAX_SIGNAL_BYTES) return;
-  io.of(targetNamespace).to(callRoom(callId)).emit('call_signal', { callId, data: signal });
-}
-
 // ─── Socket /agent ──────────────────────────────────────────────────────────
 
 function registerAgentCallHandlers(socket, io) {
@@ -508,17 +509,137 @@ function registerAgentCallHandlers(socket, io) {
     }
   });
 
-  socket.on('call_signal', (data) => relaySignal(socket, io, '/client', data));
+  // Publicación de pista del operador u oficial en Cloudflare Realtime SFU.
+  socket.on('call_sfu_publish', async (data, callback) => {
+    const ack = safeAck(callback);
+    try {
+      const callId = asObjectId(data?.callId);
+      const sdp = asString(data?.sdp, { max: MAX_SIGNAL_BYTES });
+      const mid = asString(data?.mid, { max: 16 }) || '0';
+      if (!callId || !sdp || !socket.rooms.has(callRoom(callId))) {
+        return ack({ success: false, error: 'callId y sdp son obligatorios en una llamada activa' });
+      }
+      const call = await Call.findById(callId);
+      if (!call || !['ringing', 'active'].includes(call.status)) {
+        return ack({ success: false, error: 'La llamada ya terminó' });
+      }
+      const requestedRole = String(data?.role || '').toLowerCase();
+      const role = requestedRole === 'officer' || socket.agent?.role === 'POLICE' ? 'officer' : 'operator';
+      const result = await publishParticipant({
+        call,
+        socket,
+        namespace: '/agent',
+        role,
+        sdp,
+        mid,
+        trackName: asString(data?.trackName, { max: 64 }) || `${role}-${socket.id.slice(0, 8)}`,
+        userId: socket.agent?.sub || call.agentId || '',
+        displayName: socket.agentName || call.agentName || 'Operador',
+        io,
+      });
+      ack({ success: true, ...result });
+    } catch (err) {
+      logger.error('agent_sfu_publish_failed', { error: err.message });
+      ack({ success: false, error: publicMessage(err) });
+    }
+  });
+
+  // Respuesta SDP a una renegociación iniciada por Cloudflare Realtime SFU.
+  socket.on('call_sfu_answer', async (data, callback) => {
+    const ack = safeAck(callback);
+    try {
+      const callId = asObjectId(data?.callId);
+      const sdp = asString(data?.sdp, { max: MAX_SIGNAL_BYTES });
+      const sessionId = asString(data?.sessionId, { max: 128 });
+      if (!callId || !sdp || !socket.rooms.has(callRoom(callId))) {
+        return ack({ success: false, error: 'callId y sdp son obligatorios' });
+      }
+      await submitRenegotiateAnswer({ callId, socketId: socket.id, sessionId, sdp });
+      ack({ success: true });
+    } catch (err) {
+      logger.error('agent_sfu_answer_failed', { error: err.message });
+      ack({ success: false, error: publicMessage(err) });
+    }
+  });
+
+  // Permite a un oficial asignado (conferencia a 3) o a un operador que recargó la pestaña
+  // unirse a una llamada activa en el SFU sin cortar al ciudadano.
+  socket.on('call_join_conference', async (data, callback) => {
+    const ack = safeAck(callback);
+    try {
+      const callId = asObjectId(data?.callId);
+      const ticketId = asString(data?.ticketId, { max: 128 });
+      const call = callId
+        ? await Call.findOne({ _id: callId, status: 'active' })
+        : ticketId
+          ? await Call.findOne({ externalTicketId: ticketId, status: 'active' }).sort({ createdAt: -1 })
+          : null;
+      if (!call) return ack({ success: false, error: 'No hay una llamada activa para unirse' });
+
+      socket.join(callRoom(call._id));
+      const participantName = asString(data?.agentName, { max: 120 }) || socket.agentName || 'Oficial';
+      io.of('/agent').to(callRoom(call._id)).emit('call_participant_joined', {
+        callId: String(call._id),
+        role: socket.agent?.role === 'POLICE' ? 'officer' : 'operator',
+        displayName: participantName,
+      });
+      io.of('/client').to(callRoom(call._id)).emit('call_participant_joined', {
+        callId: String(call._id),
+        role: socket.agent?.role === 'POLICE' ? 'officer' : 'operator',
+        displayName: participantName,
+      });
+      ack({ success: true, call: toCallData(call), iceServers: await getIceServers() });
+    } catch (err) {
+      logger.error('call_join_conference_failed', { error: err.message });
+      ack({ success: false, error: publicMessage(err) });
+    }
+  });
+
+  // Transferencia cálida: el operador de Sala se retira dejando conectados a Ciudadano ↔ Oficial.
+  socket.on('call_leave_operator', async (data, callback) => {
+    const ack = safeAck(callback);
+    try {
+      const callId = asObjectId(data?.callId);
+      if (!callId || !socket.rooms.has(callRoom(callId))) {
+        return ack({ success: false, error: 'Llamada no encontrada' });
+      }
+      await removeParticipant(callId, socket.id);
+      socket.leave(callRoom(callId));
+      io.of('/agent').to(callRoom(callId)).emit('call_participant_left', {
+        callId: String(callId),
+        role: 'operator',
+      });
+      ack({ success: true });
+    } catch (err) {
+      logger.error('call_leave_operator_failed', { error: err.message });
+      ack({ success: false, error: publicMessage(err) });
+    }
+  });
 
   socket.on('call_end', async (data, callback) => {
     const ack = safeAck(callback);
     try {
       const callId = asObjectId(data?.callId);
       if (!callId || !socket.rooms.has(callRoom(callId))) return ack({ success: false, error: 'Llamada no encontrada' });
-      const ended =
+      const call = await Call.findById(callId);
+      if (!call || !['ringing', 'active'].includes(call.status)) return ack({ success: true, ended: false });
+
+      const finishNow = async () =>
         (await finishCall(io, callId, { from: ['ringing'], status: 'cancelled', reason: 'caller_cancelled', endedBy: 'agent' })) ||
         (await finishCall(io, callId, { from: ['active'], status: 'ended', reason: 'hangup', endedBy: 'agent' }));
-      ack({ success: true, ended: !!ended });
+
+      if (data?.force) {
+        const ended = await finishNow();
+        return ack({ success: true, ended: !!ended });
+      }
+
+      const ended = await endCallWithOptionalFarewell({
+        call,
+        endedBy: 'agent',
+        io,
+        finishFn: finishNow,
+      });
+      ack({ success: true, ended: !!ended, farewell: !ended });
     } catch (err) {
       logger.error('call_end_failed', { error: err.message });
       ack({ success: false, error: publicMessage(err) });
@@ -527,6 +648,7 @@ function registerAgentCallHandlers(socket, io) {
 
   socket.on('disconnecting', () => {
     for (const callId of callIdsOf(socket)) {
+      void removeParticipant(callId, socket.id);
       io.of('/client').to(callRoom(callId)).emit('call_peer_disconnected', { callId });
       scheduleDisconnectCheck(io, '/agent', callId, 'agent');
     }
@@ -647,6 +769,9 @@ function registerClientCallHandlers(socket, io) {
         success: true,
         call: toCallData(target),
         operatorsOnline: salaSockets.length,
+        waitAudioUrl: sosWaitAudioUrl(target.institutionCode),
+        sfuEnabled: getSfuConfig().enabled,
+        serverWaitVoice: getMediaEngineConfig().enabled,
         iceServers: await getIceServers()
       });
     } catch (err) {
@@ -685,7 +810,56 @@ function registerClientCallHandlers(socket, io) {
     }
   });
 
-  socket.on('call_signal', (data) => relaySignal(socket, io, '/agent', data));
+  // Publicación de pista del ciudadano en Cloudflare Realtime SFU.
+  socket.on('call_sfu_publish', async (data, callback) => {
+    const ack = safeAck(callback);
+    try {
+      const callId = asObjectId(data?.callId);
+      const sdp = asString(data?.sdp, { max: MAX_SIGNAL_BYTES });
+      const mid = asString(data?.mid, { max: 16 }) || '0';
+      if (!callId || !sdp || !socket.rooms.has(callRoom(callId))) {
+        return ack({ success: false, error: 'callId y sdp son obligatorios en una llamada activa' });
+      }
+      const call = await Call.findOne({ _id: callId, ...ownCall });
+      if (!call || !['ringing', 'active'].includes(call.status)) {
+        return ack({ success: false, error: 'La llamada ya terminó' });
+      }
+      const result = await publishParticipant({
+        call,
+        socket,
+        namespace: '/client',
+        role: 'citizen',
+        sdp,
+        mid,
+        trackName: asString(data?.trackName, { max: 64 }) || `citizen-${socket.id.slice(0, 8)}`,
+        userId: socket.customerId || '',
+        displayName: socket.customerName || call.customerName || 'Ciudadano',
+        io,
+      });
+      ack({ success: true, ...result });
+    } catch (err) {
+      logger.error('client_sfu_publish_failed', { error: err.message });
+      ack({ success: false, error: publicMessage(err) });
+    }
+  });
+
+  // Respuesta SDP del ciudadano a una renegociación iniciada por Cloudflare Realtime SFU.
+  socket.on('call_sfu_answer', async (data, callback) => {
+    const ack = safeAck(callback);
+    try {
+      const callId = asObjectId(data?.callId);
+      const sdp = asString(data?.sdp, { max: MAX_SIGNAL_BYTES });
+      const sessionId = asString(data?.sessionId, { max: 128 });
+      if (!callId || !sdp || !socket.rooms.has(callRoom(callId))) {
+        return ack({ success: false, error: 'callId y sdp son obligatorios' });
+      }
+      await submitRenegotiateAnswer({ callId, socketId: socket.id, sessionId, sdp });
+      ack({ success: true });
+    } catch (err) {
+      logger.error('client_sfu_answer_failed', { error: err.message });
+      ack({ success: false, error: publicMessage(err) });
+    }
+  });
 
   socket.on('call_end', async (data, callback) => {
     const ack = safeAck(callback);
@@ -708,6 +882,7 @@ function registerClientCallHandlers(socket, io) {
 
   socket.on('disconnecting', () => {
     for (const callId of callIdsOf(socket)) {
+      void removeParticipant(callId, socket.id);
       io.of('/agent').to(callRoom(callId)).emit('call_peer_disconnected', { callId });
       scheduleDisconnectCheck(io, '/client', callId, 'customer');
     }
@@ -786,6 +961,20 @@ function registerCallRoutes(expressApp, io) {
     if (!call) return res.status(404).json({ error: 'Llamada no encontrada, sin contestar o ya grabada' });
     logger.info('call_recording_saved', { callId: String(callId), sizeBytes: call.recording.sizeBytes });
     res.status(201).json({ success: true, call: toCallHistoryData(call) });
+  });
+
+  /** Webhook interno desde `call-media-engine` (`notice_done`, `farewell_done`, `recording_ready`). */
+  expressApp.post('/api/integrations/calls/:callId/media-event', async (req, res) => {
+    const expected = (process.env.MEDIA_ENGINE_SECRET || '').trim();
+    const provided = String(req.headers['x-media-engine-secret'] || '').trim();
+    if (!expected || provided !== expected) {
+      return res.status(401).json({ error: 'No autorizado' });
+    }
+    const callId = asObjectId(req.params.callId);
+    if (!callId) return res.status(400).json({ error: 'callId inválido' });
+    const { event, recording } = req.body || {};
+    await handleMediaEngineEvent({ callId, event, recording, io });
+    res.json({ success: true });
   });
 }
 

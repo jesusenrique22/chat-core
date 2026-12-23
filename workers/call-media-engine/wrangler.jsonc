@@ -1,0 +1,41 @@
+{
+  "$schema": "https://raw.githubusercontent.com/cloudflare/workers-sdk/main/packages/wrangler/config-schema.json",
+  "name": "chat-call-media",
+  "account_id": "f284cf099d76922cf6981a8425350f7b",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  "observability": { "enabled": true },
+  "durable_objects": {
+    "bindings": [
+      { "name": "CALL_MEDIA_ROOM", "class_name": "CallMediaRoom" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["CallMediaRoom"] }
+  ],
+  "r2_buckets": [
+    { "binding": "RECORDINGS_BUCKET", "bucket_name": "maracaibo" }
+  ],
+  "vars": {
+    "RECORDINGS_BUCKET_NAME": "maracaibo",
+    "SOUNDS_PREFIX": "llamadas-sounds/"
+  },
+  "env": {
+    "preview": {
+      "name": "chat-call-media-preview",
+      "observability": { "enabled": true },
+      "durable_objects": {
+        "bindings": [
+          { "name": "CALL_MEDIA_ROOM", "class_name": "CallMediaRoom" }
+        ]
+      },
+      "r2_buckets": [
+        { "binding": "RECORDINGS_BUCKET", "bucket_name": "maracaibo" }
+      ],
+      "vars": {
+        "RECORDINGS_BUCKET_NAME": "maracaibo",
+        "SOUNDS_PREFIX": "llamadas-sounds/"
+      }
+    }
+  }
+}
