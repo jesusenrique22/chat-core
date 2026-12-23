@@ -60,6 +60,27 @@ function extractPoliceRole(roleInfo) {
   return best;
 }
 
+/** Intenta resolver la sesión vía Cloudflare Edge KV cache; devuelve undefined si no está activo o falló. */
+async function resolveViaCloudflareKv(token, url) {
+  const edgeUrl = (process.env.CLOUDFLARE_EDGE_URL || '').trim().replace(/\/+$/, '');
+  const edgeKey = (process.env.CLOUDFLARE_EDGE_KEY || '').trim();
+  if (!edgeUrl || !edgeKey) return undefined;
+  try {
+    const res = await fetch(`${edgeUrl}/auth/resolve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-api-key': edgeKey },
+      body: JSON.stringify({ token, meUrl: url }),
+      signal: AbortSignal.timeout(TIMEOUT_MS)
+    });
+    if (res.status === 401 || res.status === 403) return null;
+    if (!res.ok) return undefined;
+    const data = await res.json().catch(() => null);
+    return data?.ok ? data.user : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Devuelve { cedula, name, email, phone, customerId, isPolice, ... } o null. Si la API de SM no responde lanza 503. */
 async function resolveSessionToken(token) {
   const url = meUrl();
@@ -69,24 +90,29 @@ async function resolveSessionToken(token) {
   const cached = cache.get(key);
   if (cached && cached.expiresAt > Date.now()) return cached.citizen;
 
-  let res;
-  try {
-    res = await fetch(url, {
-      headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
-      signal: AbortSignal.timeout(TIMEOUT_MS)
-    });
-  } catch (err) {
-    logger.error('sm_auth_unreachable', { error: err.message });
-    throw new HttpError(503, 'No se pudo validar la sesión');
-  }
+  let user = await resolveViaCloudflareKv(token, url);
+  if (user === null) return remember(key, null);
 
-  if (res.status === 401 || res.status === 403) return remember(key, null);
-  if (!res.ok) {
-    logger.error('sm_auth_error', { status: res.status });
-    throw new HttpError(503, 'No se pudo validar la sesión');
-  }
+  if (user === undefined) {
+    let res;
+    try {
+      res = await fetch(url, {
+        headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+        signal: AbortSignal.timeout(TIMEOUT_MS)
+      });
+    } catch (err) {
+      logger.error('sm_auth_unreachable', { error: err.message });
+      throw new HttpError(503, 'No se pudo validar la sesión');
+    }
 
-  const user = await res.json().catch(() => null);
+    if (res.status === 401 || res.status === 403) return remember(key, null);
+    if (!res.ok) {
+      logger.error('sm_auth_error', { status: res.status });
+      throw new HttpError(503, 'No se pudo validar la sesión');
+    }
+
+    user = await res.json().catch(() => null);
+  }
   const cedula = asString(user?.dni, { max: 128 });
   if (!cedula) {
     logger.warn('sm_auth_without_dni');

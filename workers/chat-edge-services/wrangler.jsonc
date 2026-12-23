@@ -1,0 +1,49 @@
+{
+  "$schema": "https://raw.githubusercontent.com/cloudflare/workers-sdk/main/packages/wrangler/config-schema.json",
+  "name": "chat-edge-services",
+  "account_id": "f284cf099d76922cf6981a8425350f7b",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  "observability": { "enabled": true },
+  "r2_buckets": [
+    { "binding": "MEDIA_BUCKET", "bucket_name": "maracaibo" }
+  ],
+  "vars": {
+    "MEDIA_BUCKET_NAME": "maracaibo",
+    "DEFAULT_FOLDER": "ticket_chat",
+    "AUTH_CACHE_TTL_SECONDS": "300"
+  },
+  "env": {
+    "preview": {
+      "name": "chat-edge-preview",
+      "observability": { "enabled": true },
+      "r2_buckets": [
+        { "binding": "MEDIA_BUCKET", "bucket_name": "maracaibo" }
+      ],
+      "kv_namespaces": [
+        { "binding": "AUTH_CACHE_KV", "id": "37809ccb11ed42518b04f663c8df1214" }
+      ],
+      "queues": {
+        "producers": [
+          { "binding": "WEBHOOK_QUEUE", "queue": "chat-webhooks-preview" }
+        ],
+        "consumers": [
+          {
+            "queue": "chat-webhooks-preview",
+            "max_batch_size": 10,
+            "max_batch_timeout": 2,
+            "max_retries": 8,
+            "dead_letter_queue": "chat-webhooks-dlq-preview"
+          }
+        ]
+      },
+      "vars": {
+        "MEDIA_BUCKET_NAME": "maracaibo",
+        "DEFAULT_FOLDER": "ticket_chat_preview",
+        "PUBLIC_BASE_URL": "https://chat-edge-preview.4sct2cd4rg.workers.dev",
+        "SM_AUTH_ME_URL": "https://api-dev.serviciosmaracaibo.com/api/auth/me",
+        "AUTH_CACHE_TTL_SECONDS": "300"
+      }
+    }
+  }
+}

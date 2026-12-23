@@ -142,9 +142,34 @@ function drain() {
   });
 }
 
+async function enqueueViaCloudflareQueue(url, payload, label) {
+  const edgeUrl = (process.env.CLOUDFLARE_EDGE_URL || '').trim().replace(/\/+$/, '');
+  const edgeKey = (process.env.CLOUDFLARE_EDGE_KEY || '').trim();
+  if (!edgeUrl || !edgeKey) return false;
+  try {
+    const res = await fetch(`${edgeUrl}/webhooks/enqueue`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-api-key': edgeKey },
+      body: JSON.stringify({ url, payload, label }),
+      signal: AbortSignal.timeout(3000)
+    });
+    if (res.ok) {
+      await res.arrayBuffer().catch(() => {});
+      logger.info('webhook_queued_cloudflare', { label });
+      return true;
+    }
+    logger.warn('webhook_cf_queue_rejected', { label, status: res.status });
+    return false;
+  } catch (err) {
+    logger.warn('webhook_cf_queue_unreachable', { label, error: err.message });
+    return false;
+  }
+}
+
 async function enqueueWebhook(payload, label = '') {
   const url = process.env.NOTIFICATIONS_API_URL;
   if (!url) return;
+  if (await enqueueViaCloudflareQueue(url, payload, label)) return;
   try {
     await WebhookJob.create({ url, payload, label });
     drain();
