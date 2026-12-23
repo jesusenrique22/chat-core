@@ -6,7 +6,7 @@
   "compatibility_date": "2026-11-01",
   "workers_dev": false,
   "routes": [
-    { "pattern": "chat.serviciosmaracaibo.com", "custom_domain": true }
+    { "pattern": "relay.serviciosmaracaibo.com", "custom_domain": true }
   ],
   "observability": { "enabled": true },
   "durable_objects": {
@@ -35,7 +35,7 @@
       "name": "chat-core-worker-preview",
       "workers_dev": false,
       "routes": [
-        { "pattern": "chat-dev.serviciosmaracaibo.com", "custom_domain": true }
+        { "pattern": "relay-dev.serviciosmaracaibo.com", "custom_domain": true }
       ],
       "observability": { "enabled": true },
       "durable_objects": {

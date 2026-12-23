@@ -26,7 +26,7 @@ export default {
     const url = new URL(request.url);
     if (url.pathname === '/health') {
       return new Response(
-        JSON.stringify({ ok: true, service: 'chat-call-media', bucket: env.RECORDINGS_BUCKET_NAME || 'maracaibo' }),
+        JSON.stringify({ ok: true, status: 'live' }),
         { headers: { 'content-type': 'application/json; charset=utf-8' } },
       );
     }

@@ -210,13 +210,7 @@ export default {
     const url = new URL(request.url);
 
     if (url.pathname === '/health') {
-      return json({
-        ok: true,
-        service: 'chat-edge-services',
-        bucket: env.MEDIA_BUCKET_NAME || 'maracaibo',
-        queue: Boolean(env.WEBHOOK_QUEUE),
-        kv: Boolean(env.AUTH_CACHE_KV),
-      });
+      return json({ ok: true, status: 'live' });
     }
 
     if (request.method === 'POST' && url.pathname === '/upload') {

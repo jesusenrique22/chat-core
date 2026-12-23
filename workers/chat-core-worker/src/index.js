@@ -117,20 +117,9 @@ export default {
     const url = new URL(request.url);
     const p = url.pathname;
 
-    // ─── Salud ─────────────────────────────────────────────────────────────
+    // ─── Salud (mínima, sin exponer detalles internos de infraestructura) ──
     if (p === '/health' || p === '/api/integrations/health') {
-      const hubStats = await getHubStub(env)
-        .fetch('https://hub.internal/hub/stats')
-        .then((r) => r.json())
-        .catch(() => ({}));
-      return jsonResponse({
-        ok: true,
-        service: 'chat-core-worker',
-        engine: 'cloudflare-d1-do-sfu',
-        status: 'live',
-        time: new Date().toISOString(),
-        ...hubStats,
-      });
+      return jsonResponse({ ok: true, status: 'live' });
     }
 
     // ─── WebSocket Nativo (/ws/client y /ws/agent) ─────────────────────────
