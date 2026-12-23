@@ -6,13 +6,25 @@
 const mongoose = require('mongoose');
 
 const CALL_STATUSES = ['ringing', 'active', 'ended', 'missed', 'rejected', 'cancelled'];
+const CALL_DIRECTIONS = ['agent_to_citizen', 'citizen_to_sala', 'officer_to_citizen'];
 
 const callSchema = new mongoose.Schema({
   conversationId: { type: mongoose.Schema.Types.ObjectId, ref: 'Conversation', required: true },
   platformId: { type: mongoose.Schema.Types.ObjectId, ref: 'Platform', required: true },
+  direction: { type: String, enum: CALL_DIRECTIONS, default: 'agent_to_citizen' },
+  institutionCode: { type: String, default: '' },
   customerId: { type: String, required: true },
   customerName: { type: String, default: '' },
+  customerPhone: { type: String, default: '' },
   externalTicketId: { type: String, default: '' },
+  callerLocation: {
+    lat: { type: Number, default: null },
+    lng: { type: Number, default: null },
+    accuracy: { type: Number, default: null },
+    updatedAt: { type: Date, default: null }
+  },
+  parish: { type: String, default: '' },
+  falseAlarmCount: { type: Number, default: 0 },
   /** Nombre que ve el ciudadano en la pantalla de llamada entrante. */
   agentName: { type: String, default: 'Agente' },
   /** Remitente de los avisos de la llamada en el chat (no es el agente: es el sistema). */
@@ -27,7 +39,7 @@ const callSchema = new mongoose.Schema({
   /** ID del usuario en el Sistema de Tickets (auditoría). */
   agentId: { type: String, default: '' },
   /** SHA-256 del token de un solo uso que autoriza al panel a unirse a la llamada. */
-  agentTokenHash: { type: String, required: true, select: false },
+  agentTokenHash: { type: String, default: '', select: false },
   status: { type: String, enum: CALL_STATUSES, default: 'ringing' },
   /** Cuándo se hizo sonar al ciudadano (call_join del agente). */
   invitedAt: { type: Date, default: null },
@@ -58,6 +70,8 @@ const callSchema = new mongoose.Schema({
 callSchema.index({ platformId: 1, customerId: 1, status: 1 });
 callSchema.index({ conversationId: 1, createdAt: -1 });
 callSchema.index({ externalTicketId: 1, createdAt: -1 });
+callSchema.index({ direction: 1, institutionCode: 1, status: 1, createdAt: -1 });
 
 module.exports = mongoose.model('Call', callSchema);
 module.exports.CALL_STATUSES = CALL_STATUSES;
+module.exports.CALL_DIRECTIONS = CALL_DIRECTIONS;

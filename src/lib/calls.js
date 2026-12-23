@@ -18,9 +18,11 @@ const { authenticateRequest, isTicketsPlatform } = require('./auth');
 const { DELIVERY_CHANNELS, findConversationByTicketId, recordMessage } = require('./messageStore');
 const { badRequest, conflict, notFound, publicMessage } = require('./errors');
 const { asString, asObjectId, safeAck } = require('./validate');
+const { getSalaRoom } = require('./socketRooms');
 const logger = require('./logger');
 
 const RING_TIMEOUT_MS = Number(process.env.CALL_RING_TIMEOUT_MS) || 45_000;
+const SOS_RING_TIMEOUT_MS = Number(process.env.CALL_SOS_RING_TIMEOUT_MS) || 60_000;
 /** Tiempo para reconectar el socket sin cortar la llamada (el audio WebRTC sigue mientras tanto). */
 const DISCONNECT_GRACE_MS = Number(process.env.CALL_DISCONNECT_GRACE_MS) || 30_000;
 /** Una llamada "activa" más vieja que esto se considera abandonada (no bloquea nuevas). */
@@ -144,9 +146,26 @@ function toCallData(call) {
     callId: String(call._id),
     conversationId: String(call.conversationId),
     ticketId: call.externalTicketId || null,
+    caseNumber: call.caseNumber || '',
+    direction: call.direction || 'agent_to_citizen',
+    institutionCode: call.institutionCode || '',
     callerName: call.agentName,
+    customerId: call.customerId || '',
+    customerName: call.customerName || '',
+    customerPhone: call.customerPhone || '',
+    callerLocation:
+      call.callerLocation && call.callerLocation.lat != null && call.callerLocation.lng != null
+        ? {
+            lat: call.callerLocation.lat,
+            lng: call.callerLocation.lng,
+            accuracy: call.callerLocation.accuracy ?? null,
+            updatedAt: call.callerLocation.updatedAt || null
+          }
+        : null,
+    parish: call.parish || '',
+    falseAlarmCount: Number(call.falseAlarmCount) || 0,
     status: call.status,
-    ringTimeoutMs: RING_TIMEOUT_MS,
+    ringTimeoutMs: call.direction === 'citizen_to_sala' ? SOS_RING_TIMEOUT_MS : RING_TIMEOUT_MS,
     createdAt: call.createdAt,
     answeredAt: call.answeredAt || null
   };
@@ -215,9 +234,21 @@ async function finishCall(io, callId, { from, status, reason, endedBy, filter = 
     await Call.updateOne({ _id: call._id }, { $set: { durationMs: call.durationMs } });
   }
 
-  const payload = { callId: String(call._id), status: call.status, reason, durationMs: call.durationMs };
+  const payload = {
+    callId: String(call._id),
+    ticketId: call.externalTicketId || null,
+    caseNumber: call.caseNumber || '',
+    direction: call.direction || 'agent_to_citizen',
+    institutionCode: call.institutionCode || '',
+    status: call.status,
+    reason,
+    durationMs: call.durationMs
+  };
   const room = callRoom(call._id);
   io.of('/agent').to(room).emit('call_ended', payload);
+  if (call.direction === 'citizen_to_sala' && call.institutionCode) {
+    io.of('/agent').to(getSalaRoom(call.institutionCode)).emit('sala_call_ended', payload);
+  }
   io.of('/client').to([room, customerRoom(call.platformId, call.customerId)]).emit('call_ended', payload);
   logger.info('call_finished', { callId: payload.callId, status, reason, durationMs: call.durationMs });
 
@@ -226,8 +257,8 @@ async function finishCall(io, callId, { from, status, reason, endedBy, filter = 
   return call;
 }
 
-/** Crea la llamada (la invoca el Sistema de Tickets, que ya validó quién llama). */
-async function createCall({ ticketId, agentName, agentId, systemName, caseNumber }, io) {
+/** Crea la llamada (la invoca el Sistema de Tickets o un Oficial POLICE verificado). */
+async function createCall({ ticketId, agentName, agentId, systemName, caseNumber, direction = 'agent_to_citizen', institutionCode = '' }, io) {
   const id = asString(ticketId, { max: 128 });
   if (!id) throw badRequest('ticketId es obligatorio');
 
@@ -239,7 +270,7 @@ async function createCall({ ticketId, agentName, agentId, systemName, caseNumber
     platformId: conversation.platformId,
     customerId: conversation.customerId,
     $or: [
-      { status: 'ringing', createdAt: { $gt: new Date(now - RING_TIMEOUT_MS - 5000) } },
+      { status: 'ringing', createdAt: { $gt: new Date(now - SOS_RING_TIMEOUT_MS - 5000) } },
       { status: 'active', answeredAt: { $gt: new Date(now - STALE_ACTIVE_MS) } }
     ]
   });
@@ -249,6 +280,8 @@ async function createCall({ ticketId, agentName, agentId, systemName, caseNumber
   const call = await Call.create({
     conversationId: conversation._id,
     platformId: conversation.platformId,
+    direction,
+    institutionCode: asString(institutionCode, { max: 20 }).toUpperCase(),
     customerId: conversation.customerId,
     customerName: conversation.customerName,
     externalTicketId: conversation.externalTicketId || id,
@@ -265,8 +298,102 @@ async function createCall({ ticketId, agentName, agentId, systemName, caseNumber
       .catch((err) => logger.error('call_timeout_failed', { error: err.message }));
   }, RING_TIMEOUT_MS).unref();
 
-  logger.info('call_created', { callId: String(call._id), ticketId: id });
+  logger.info('call_created', { callId: String(call._id), ticketId: id, direction });
   return { call, agentToken, iceServers: await getIceServers() };
+}
+
+/**
+ * Crea una llamada SOS saliente del ciudadano hacia la Sala Situacional (ej. Polimaracaibo `PM`).
+ * Si el mismo ciudadano ya tiene una llamada SOS sonando para ese caso, la reutiliza.
+ */
+async function createCitizenEmergencyCall(
+  {
+    platformId,
+    conversationId,
+    ticketId,
+    caseNumber,
+    institutionCode = 'PM',
+    customerId,
+    customerName = '',
+    customerPhone = '',
+    callerLocation = null,
+    parish = '',
+    falseAlarmCount = 0
+  },
+  io
+) {
+  const inst = asString(institutionCode, { max: 20 }).toUpperCase() || 'PM';
+  const now = Date.now();
+
+  const existing = await Call.findOne({
+    platformId,
+    customerId,
+    direction: 'citizen_to_sala',
+    status: { $in: ['ringing', 'active'] },
+    $or: [
+      { status: 'ringing', createdAt: { $gt: new Date(now - SOS_RING_TIMEOUT_MS) } },
+      { status: 'active', answeredAt: { $gt: new Date(now - STALE_ACTIVE_MS) } }
+    ]
+  });
+  if (existing) {
+    if (existing.externalTicketId === String(ticketId)) {
+      return { call: existing, iceServers: await getIceServers(), reused: true };
+    }
+    throw conflict('Ya tienes una llamada de emergencia en curso');
+  }
+
+  const loc =
+    callerLocation && Number.isFinite(Number(callerLocation.lat)) && Number.isFinite(Number(callerLocation.lng))
+      ? {
+          lat: Number(callerLocation.lat),
+          lng: Number(callerLocation.lng),
+          accuracy: Number.isFinite(Number(callerLocation.accuracy)) ? Number(callerLocation.accuracy) : null,
+          updatedAt: new Date()
+        }
+      : { lat: null, lng: null, accuracy: null, updatedAt: null };
+
+  const call = await Call.create({
+    conversationId,
+    platformId,
+    direction: 'citizen_to_sala',
+    institutionCode: inst,
+    customerId,
+    customerName: asString(customerName, { max: 200 }) || 'Ciudadano',
+    customerPhone: asString(customerPhone, { max: 40 }) || '',
+    externalTicketId: String(ticketId || ''),
+    callerLocation: loc,
+    parish: asString(parish, { max: 120 }) || '',
+    falseAlarmCount: Math.max(0, Number(falseAlarmCount) || 0),
+    agentName: inst === 'PM' ? 'Sala Situacional Polimaracaibo' : `Sala Situacional ${inst}`,
+    systemName: inst === 'PM' ? 'Polimaracaibo' : inst,
+    caseNumber: asString(caseNumber, { max: 40 }) || ''
+  });
+
+  setTimeout(() => {
+    finishCall(io, call._id, { from: ['ringing'], status: 'missed', reason: 'no_answer', endedBy: 'system' })
+      .catch((err) => logger.error('sos_call_timeout_failed', { error: err.message }));
+  }, SOS_RING_TIMEOUT_MS).unref();
+
+  logger.info('sos_call_created', { callId: String(call._id), ticketId: String(ticketId), inst });
+  return { call, iceServers: await getIceServers(), reused: false };
+}
+
+/** Emite a un operador recién conectado a `sala-<inst>` todas las llamadas SOS que siguen timbrando. */
+async function emitPendingSalaCalls(socket, institutionCode) {
+  const inst = asString(institutionCode, { max: 20 }).toUpperCase();
+  if (!inst) return;
+  const pending = await Call.find({
+    direction: 'citizen_to_sala',
+    institutionCode: inst,
+    status: 'ringing',
+    invitedAt: { $ne: null },
+    createdAt: { $gt: new Date(Date.now() - SOS_RING_TIMEOUT_MS) }
+  })
+    .sort({ createdAt: 1 })
+    .lean();
+  for (const call of pending) {
+    socket.emit('sala_call_incoming', toCallData(call));
+  }
 }
 
 /** Si nadie de ese lado vuelve a la sala de la llamada en el período de gracia, se corta. */
@@ -308,7 +435,10 @@ function registerAgentCallHandlers(socket, io) {
       if (!callId || !token) return ack({ success: false, error: 'callId y token son obligatorios' });
 
       const call = await Call.findById(callId).select('+agentTokenHash');
-      const valid = call && crypto.timingSafeEqual(Buffer.from(call.agentTokenHash), Buffer.from(hashToken(token)));
+      const valid =
+        call &&
+        call.agentTokenHash &&
+        crypto.timingSafeEqual(Buffer.from(call.agentTokenHash), Buffer.from(hashToken(token)));
       if (!valid) return ack({ success: false, error: 'Llamada no autorizada' });
       if (!['ringing', 'active'].includes(call.status)) {
         return ack({ success: false, error: 'La llamada ya terminó', status: call.status });
@@ -332,6 +462,48 @@ function registerAgentCallHandlers(socket, io) {
       ack({ success: true, call: toCallData(invited || call) });
     } catch (err) {
       logger.error('call_join_failed', { error: err.message });
+      ack({ success: false, error: publicMessage(err) });
+    }
+  });
+
+  // Un operador de la Sala Situacional reclama de forma atómica una llamada SOS entrante.
+  socket.on('sala_call_claim', async (data, callback) => {
+    const ack = safeAck(callback);
+    try {
+      const callId = asObjectId(data?.callId);
+      if (!callId) return ack({ success: false, error: 'callId es obligatorio' });
+
+      const agentName = asString(data?.agentName, { max: 120 }) || socket.agentName || 'Sala Polimaracaibo';
+      const agentId = asString(data?.agentId, { max: 64 }) || socket.agent?.sub || '';
+
+      const call = await Call.findOneAndUpdate(
+        { _id: callId, direction: 'citizen_to_sala', status: 'ringing' },
+        { $set: { status: 'active', answeredAt: new Date(), agentName, agentId } },
+        { returnDocument: 'after' }
+      );
+      if (!call) {
+        return ack({ success: false, error: 'La llamada ya fue contestada por otro operador o finalizó' });
+      }
+
+      socket.join(callRoom(callId));
+      // Silencia a los demás operadores conectados en la sala de la institución.
+      if (call.institutionCode) {
+        socket.to(getSalaRoom(call.institutionCode)).emit('sala_call_claimed', {
+          callId: String(call._id),
+          ticketId: call.externalTicketId || null,
+          caseNumber: call.caseNumber || '',
+          claimedBy: agentName
+        });
+      }
+      // Avisa al ciudadano: su app crea y envía la SDP Offer por WebRTC.
+      io.of('/client').to(callRoom(callId)).emit('call_accepted', {
+        callId: String(call._id),
+        callerName: agentName
+      });
+
+      ack({ success: true, call: toCallData(call), iceServers: await getIceServers() });
+    } catch (err) {
+      logger.error('sala_call_claim_failed', { error: err.message });
       ack({ success: false, error: publicMessage(err) });
     }
   });
@@ -368,6 +540,7 @@ async function emitPendingCalls(socket) {
   const pending = await Call.find({
     platformId: socket.platform._id,
     customerId: socket.customerId,
+    direction: { $ne: 'citizen_to_sala' },
     status: 'ringing',
     invitedAt: { $ne: null },
     createdAt: { $gt: new Date(Date.now() - RING_TIMEOUT_MS) }
@@ -437,6 +610,81 @@ function registerClientCallHandlers(socket, io) {
     }
   });
 
+  // Llamada SOS saliente del ciudadano hacia Sala Situacional (hace timbrar a sala-<inst>).
+  socket.on('call_dial', async (data, callback) => {
+    const ack = safeAck(callback);
+    try {
+      const callId = asObjectId(data?.callId);
+      if (!callId) return ack({ success: false, error: 'callId es obligatorio' });
+
+      const call = await Call.findOne({
+        _id: callId,
+        direction: 'citizen_to_sala',
+        ...ownCall
+      });
+      if (!call) return ack({ success: false, error: 'Llamada de emergencia no encontrada' });
+      if (!['ringing', 'active'].includes(call.status)) {
+        return ack({ success: false, error: 'La llamada ya terminó', status: call.status });
+      }
+
+      socket.join(callRoom(callId));
+
+      const invited = await Call.findOneAndUpdate(
+        { _id: callId, status: 'ringing', invitedAt: null },
+        { $set: { invitedAt: new Date() } },
+        { returnDocument: 'after' }
+      );
+      const target = invited || call;
+      if (invited && target.institutionCode) {
+        io.of('/agent').to(getSalaRoom(target.institutionCode)).emit('sala_call_incoming', toCallData(target));
+      }
+
+      const salaSockets = target.institutionCode
+        ? await io.of('/agent').in(getSalaRoom(target.institutionCode)).fetchSockets()
+        : [];
+
+      ack({
+        success: true,
+        call: toCallData(target),
+        operatorsOnline: salaSockets.length,
+        iceServers: await getIceServers()
+      });
+    } catch (err) {
+      logger.error('call_dial_failed', { error: err.message });
+      ack({ success: false, error: publicMessage(err) });
+    }
+  });
+
+  // Actualización GPS en vivo durante una llamada SOS activa o timbrando.
+  socket.on('call_location_update', async (data) => {
+    try {
+      const callId = asObjectId(data?.callId);
+      const lat = Number(data?.lat);
+      const lng = Number(data?.lng);
+      if (!callId || !socket.rooms.has(callRoom(callId))) return;
+      if (!Number.isFinite(lat) || !Number.isFinite(lng) || (lat === 0 && lng === 0)) return;
+      const accuracy = Number.isFinite(Number(data?.accuracy)) ? Number(data.accuracy) : null;
+
+      const updated = await Call.findOneAndUpdate(
+        { _id: callId, status: { $in: ['ringing', 'active'] }, ...ownCall },
+        { $set: { callerLocation: { lat, lng, accuracy, updatedAt: new Date() } } },
+        { returnDocument: 'after' }
+      ).lean();
+      if (!updated) return;
+
+      const rooms = [callRoom(callId)];
+      if (updated.institutionCode) rooms.push(getSalaRoom(updated.institutionCode));
+      io.of('/agent').to(rooms).emit('call_location_updated', {
+        callId: String(updated._id),
+        ticketId: updated.externalTicketId || null,
+        caseNumber: updated.caseNumber || '',
+        location: { lat, lng, accuracy }
+      });
+    } catch (err) {
+      logger.warn('call_location_update_failed', { error: err.message });
+    }
+  });
+
   socket.on('call_signal', (data) => relaySignal(socket, io, '/agent', data));
 
   socket.on('call_end', async (data, callback) => {
@@ -444,9 +692,13 @@ function registerClientCallHandlers(socket, io) {
     try {
       const callId = asObjectId(data?.callId);
       if (!callId || !socket.rooms.has(callRoom(callId))) return ack({ success: false, error: 'Llamada no encontrada' });
-      const ended = await finishCall(io, callId, {
-        from: ['active'], status: 'ended', reason: 'hangup', endedBy: 'customer', filter: ownCall
-      });
+      const ended =
+        (await finishCall(io, callId, {
+          from: ['ringing'], status: 'cancelled', reason: 'caller_cancelled', endedBy: 'customer', filter: ownCall
+        })) ||
+        (await finishCall(io, callId, {
+          from: ['active'], status: 'ended', reason: 'hangup', endedBy: 'customer', filter: ownCall
+        }));
       ack({ success: true, ended: !!ended });
     } catch (err) {
       logger.error('call_end_failed', { error: err.message });
@@ -539,8 +791,11 @@ function registerCallRoutes(expressApp, io) {
 
 module.exports = {
   RING_TIMEOUT_MS,
+  SOS_RING_TIMEOUT_MS,
   getIceServers,
   createCall,
+  createCitizenEmergencyCall,
+  emitPendingSalaCalls,
   finishCall,
   toCallData,
   formatDuration,

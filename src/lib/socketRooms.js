@@ -8,4 +8,8 @@ const getDepartmentRoom = (departmentId) => `dept-${departmentId}`;
 /** Sala de un ciudadano: todos sus sockets, sin importar la conversación que tengan abierta. */
 const getCitizenRoom = (customerId) => `citizen-${normalizeCustomerId(customerId)}`;
 
-module.exports = { AGENTS_DASHBOARD_ROOM, getDepartmentRoom, getCitizenRoom };
+/** Sala Situacional de una institución (ej. `sala-PM` para Polimaracaibo). */
+const getSalaRoom = (institutionCode) =>
+  `sala-${String(institutionCode || '').trim().toUpperCase()}`;
+
+module.exports = { AGENTS_DASHBOARD_ROOM, getDepartmentRoom, getCitizenRoom, getSalaRoom };

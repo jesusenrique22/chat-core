@@ -10,7 +10,8 @@ const { HttpError } = require('./errors');
 const logger = require('./logger');
 
 const TIMEOUT_MS = Number(process.env.TICKETS_API_TIMEOUT_MS) || 10_000;
-const GATEWAY_PATH = '/integrations/chat-core/tickets';
+const INTEGRATION_BASE_PATH = '/integrations/chat-core';
+const GATEWAY_PATH = `${INTEGRATION_BASE_PATH}/tickets`;
 
 function ticketsBaseUrl() {
   const explicit = (process.env.TICKETS_API_URL || '').trim();
@@ -19,11 +20,11 @@ function ticketsBaseUrl() {
 }
 
 /**
+ * Llamada servidor-a-servidor bajo `/integrations/chat-core<path>`.
  * Devuelve { status, data } tal como responde Tickets. Sin respuesta lanza 502/504.
- * Las lecturas se reintentan una vez; las escrituras no, porque podrían duplicar un ticket.
  */
-async function callTickets(path = '', { method = 'GET', body, query } = {}) {
-  const url = new URL(`${ticketsBaseUrl()}${GATEWAY_PATH}${path}`);
+async function callTicketsIntegration(path = '', { method = 'GET', body, query } = {}) {
+  const url = new URL(`${ticketsBaseUrl()}${INTEGRATION_BASE_PATH}${path}`);
   for (const [key, value] of Object.entries(query || {})) {
     if (value !== undefined && value !== null && value !== '') url.searchParams.set(key, String(value));
   }
@@ -48,6 +49,14 @@ async function callTickets(path = '', { method = 'GET', body, query } = {}) {
 }
 
 /**
+ * Devuelve { status, data } tal como responde Tickets bajo `/integrations/chat-core/tickets`.
+ * Las lecturas se reintentan una vez; las escrituras no, porque podrían duplicar un ticket.
+ */
+async function callTickets(path = '', options = {}) {
+  return callTicketsIntegration(`/tickets${path}`, options);
+}
+
+/**
  * ¿El ticket está CERRADO (estado definitivo)? Se consulta solo al ir a reabrir una conversación.
  * Un ticket que Tickets no conoce no está cerrado. Sin respuesta se asume cerrado: mejor un chat
  * que sigue cerrado un momento que reabrir uno definitivo.
@@ -64,4 +73,4 @@ async function isTicketLocked(ticketId) {
   }
 }
 
-module.exports = { callTickets, isTicketLocked };
+module.exports = { callTickets, callTicketsIntegration, isTicketLocked };

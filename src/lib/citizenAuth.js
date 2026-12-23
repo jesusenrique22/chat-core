@@ -40,7 +40,27 @@ function remember(key, citizen) {
   return citizen;
 }
 
-/** Devuelve { cedula, name } o null. Si la API de SM no responde lanza 503: sin certeza no se entra. */
+function extractPoliceRole(roleInfo) {
+  if (!Array.isArray(roleInfo)) return { isPolice: false, role: null, level: null };
+  let best = { isPolice: false, role: null, level: null };
+  for (const item of roleInfo) {
+    if (!item || typeof item !== 'object') continue;
+    if (String(item.servicio || '').trim().toUpperCase() !== 'POLICE') continue;
+    const role = String(item.role || '').trim().toLowerCase();
+    if (role !== 'fiscal' && role !== 'admin') continue;
+    const level = item.role_level == null ? null : Number.isFinite(Number(item.role_level)) ? Number(item.role_level) : null;
+    if (
+      !best.isPolice ||
+      (role === 'admin' && best.role !== 'admin') ||
+      (role === best.role && (level ?? -1) > (best.level ?? -1))
+    ) {
+      best = { isPolice: true, role, level };
+    }
+  }
+  return best;
+}
+
+/** Devuelve { cedula, name, email, phone, customerId, isPolice, ... } o null. Si la API de SM no responde lanza 503. */
 async function resolveSessionToken(token) {
   const url = meUrl();
   if (!url) return null;
@@ -72,7 +92,17 @@ async function resolveSessionToken(token) {
     logger.warn('sm_auth_without_dni');
     return remember(key, null);
   }
-  return remember(key, { cedula, name: asString(user?.name, { max: 200 }) || '' });
+  const police = extractPoliceRole(user?.role_info);
+  return remember(key, {
+    cedula,
+    name: asString(user?.name, { max: 200 }) || '',
+    email: asString(user?.email, { max: 200 }) || '',
+    phone: asString(user?.phone, { max: 40 }) || '',
+    customerId: asString(user?.customerId, { max: 128 }) || '',
+    isPolice: police.isPolice,
+    policeRole: police.role,
+    policeRoleLevel: police.level
+  });
 }
 
 /** Acepta la sesión de SM o, si hay CITIZEN_TOKEN_SECRET, un token firmado. */

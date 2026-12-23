@@ -37,6 +37,7 @@ const { clampInt, asDate } = require('./src/lib/validate');
 const { errorMiddleware } = require('./src/lib/errors');
 const { startWebhookWorker, stopWebhookWorker } = require('./src/lib/webhooks');
 const { registerTicketGatewayRoutes } = require('./src/lib/ticketGateway');
+const { registerEmergencyGatewayRoutes } = require('./src/lib/emergencyGateway');
 const { attachRedisAdapter } = require('./src/lib/socketAdapter');
 const { attachRequestLog } = require('./src/lib/requestLog');
 const { registerClientNamespace } = require('./src/sockets/clientNamespace');
@@ -211,6 +212,7 @@ function configureExpress(expressApp, io, corsOriginHandler) {
   registerUploadRoutes(expressApp);
   registerIntegrationRoutes(expressApp, io);
   registerTicketGatewayRoutes(expressApp, io);
+  registerEmergencyGatewayRoutes(expressApp, io);
   registerCallRoutes(expressApp, io);
   registerAppointmentRoutes(expressApp, io.of('/agent'), io.of('/client'));
 

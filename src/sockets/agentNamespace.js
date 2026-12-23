@@ -10,8 +10,8 @@ const {
 } = require('../lib/messageStore');
 const { validateMessagePayload } = require('../lib/messageHelpers');
 const { agentSocketAuth } = require('../lib/auth');
-const { registerAgentCallHandlers } = require('../lib/calls');
-const { AGENTS_DASHBOARD_ROOM, getDepartmentRoom } = require('../lib/socketRooms');
+const { registerAgentCallHandlers, emitPendingSalaCalls } = require('../lib/calls');
+const { AGENTS_DASHBOARD_ROOM, getDepartmentRoom, getSalaRoom } = require('../lib/socketRooms');
 const { shouldThrottleSocketEvent, shouldRateLimitSocketEvent } = require('../lib/throttle');
 const { asString, asObjectId, safeAck } = require('../lib/validate');
 const { publicMessage } = require('../lib/errors');
@@ -41,13 +41,37 @@ function registerAgentNamespace(io) {
           room !== socket.id &&
           room !== conversationId &&
           room !== AGENTS_DASHBOARD_ROOM &&
-          !room.startsWith('dept-')
+          !room.startsWith('dept-') &&
+          !room.startsWith('sala-') &&
+          !room.startsWith('call-')
         ) {
           socket.leave(room);
         }
       });
       socket.join(conversationId);
       logger.debug('agent_joined_room', { conversationId });
+    });
+
+    // Unir al operador a la Sala Situacional de su institución (ej. `PM` para Polimaracaibo)
+    socket.on('join_sala', (data, callback) => {
+      const ack = safeAck(callback);
+      const institutionCode = asString(data?.institutionCode, { max: 20 }).toUpperCase();
+      if (!institutionCode) return ack({ success: false, error: 'institutionCode es obligatorio' });
+      const salaRoom = getSalaRoom(institutionCode);
+      socket.join(salaRoom);
+      logger.info('agent_joined_sala_room', { institutionCode, salaRoom });
+      emitPendingSalaCalls(socket, institutionCode).catch((err) =>
+        logger.error('pending_sala_calls_failed', { error: err.message })
+      );
+      ack({ success: true, salaRoom });
+    });
+
+    socket.on('leave_sala', (data) => {
+      const institutionCode = asString(data?.institutionCode, { max: 20 }).toUpperCase();
+      if (!institutionCode) return;
+      const salaRoom = getSalaRoom(institutionCode);
+      socket.leave(salaRoom);
+      logger.info('agent_left_sala_room', { institutionCode, salaRoom });
     });
 
     // Unir al Jefe de Departamento a la sala de su departamento CPU
