@@ -1,0 +1,13 @@
+{
+  "name": "chat-core-worker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "deploy:preview": "wrangler deploy --env preview",
+    "db:init:preview": "wrangler d1 execute chat-core-preview --remote --file=schema.sql",
+    "test": "node --test test/*.test.mjs"
+  }
+}

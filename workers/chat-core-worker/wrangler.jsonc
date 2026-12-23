@@ -1,0 +1,76 @@
+{
+  "$schema": "https://raw.githubusercontent.com/cloudflare/workers-sdk/main/packages/wrangler/config-schema.json",
+  "name": "chat-core-worker",
+  "account_id": "f284cf099d76922cf6981a8425350f7b",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": false,
+  "routes": [
+    { "pattern": "chat.serviciosmaracaibo.com", "custom_domain": true }
+  ],
+  "observability": { "enabled": true },
+  "durable_objects": {
+    "bindings": [
+      { "name": "REALTIME_HUB", "class_name": "RealtimeHubDO" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["RealtimeHubDO"] }
+  ],
+  "r2_buckets": [
+    { "binding": "MEDIA_BUCKET", "bucket_name": "maracaibo" }
+  ],
+  "vars": {
+    "PUBLIC_MEDIA_URL": "https://media.serviciosmaracaibo.com",
+    "CALL_MEDIA_ENGINE_URL": "https://media-calls.serviciosmaracaibo.com",
+    "SM_AUTH_ME_URL": "https://api.serviciosmaracaibo.com/api/auth/me",
+    "CALLS_PUSH_URL": "https://api.serviciosmaracaibo.com/api/calls/push",
+    "TICKETS_API_URL": "https://soporte.smart.com.ve",
+    "NOTIFICATIONS_API_URL": "https://soporte.smart.com.ve/notifications/ticket",
+    "BUCKET_FOLDER": "ticket_chat",
+    "AUTH_CACHE_TTL_SECONDS": "300"
+  },
+  "env": {
+    "preview": {
+      "name": "chat-core-worker-preview",
+      "workers_dev": false,
+      "routes": [
+        { "pattern": "chat-dev.serviciosmaracaibo.com", "custom_domain": true }
+      ],
+      "observability": { "enabled": true },
+      "durable_objects": {
+        "bindings": [
+          { "name": "REALTIME_HUB", "class_name": "RealtimeHubDO" }
+        ]
+      },
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "chat-core-preview",
+          "database_id": "a2bf0e25-e59c-4061-9394-c080b7f69e6b"
+        }
+      ],
+      "kv_namespaces": [
+        { "binding": "AUTH_CACHE_KV", "id": "37809ccb11ed42518b04f663c8df1214" }
+      ],
+      "queues": {
+        "producers": [
+          { "binding": "WEBHOOK_QUEUE", "queue": "chat-webhooks-preview" }
+        ]
+      },
+      "r2_buckets": [
+        { "binding": "MEDIA_BUCKET", "bucket_name": "maracaibo" }
+      ],
+      "vars": {
+        "PUBLIC_MEDIA_URL": "https://media-dev.serviciosmaracaibo.com",
+        "CALL_MEDIA_ENGINE_URL": "https://media-calls-dev.serviciosmaracaibo.com",
+        "SM_AUTH_ME_URL": "https://api-dev.serviciosmaracaibo.com/api/auth/me",
+        "CALLS_PUSH_URL": "https://api-dev.serviciosmaracaibo.com/api/calls/push",
+        "TICKETS_API_URL": "https://soporte-dev.smart.com.ve",
+        "NOTIFICATIONS_API_URL": "https://soporte-dev.smart.com.ve/notifications/ticket",
+        "BUCKET_FOLDER": "ticket_chat_preview",
+        "AUTH_CACHE_TTL_SECONDS": "300"
+      }
+    }
+  }
+}
