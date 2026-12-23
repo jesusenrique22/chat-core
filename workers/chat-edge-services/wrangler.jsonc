@@ -4,6 +4,10 @@
   "account_id": "f284cf099d76922cf6981a8425350f7b",
   "main": "src/index.js",
   "compatibility_date": "2026-11-01",
+  "workers_dev": false,
+  "routes": [
+    { "pattern": "media.serviciosmaracaibo.com", "custom_domain": true }
+  ],
   "observability": { "enabled": true },
   "r2_buckets": [
     { "binding": "MEDIA_BUCKET", "bucket_name": "maracaibo" }
@@ -11,11 +15,17 @@
   "vars": {
     "MEDIA_BUCKET_NAME": "maracaibo",
     "DEFAULT_FOLDER": "ticket_chat",
+    "PUBLIC_BASE_URL": "https://media.serviciosmaracaibo.com",
+    "SM_AUTH_ME_URL": "https://api.serviciosmaracaibo.com/api/auth/me",
     "AUTH_CACHE_TTL_SECONDS": "300"
   },
   "env": {
     "preview": {
       "name": "chat-edge-preview",
+      "workers_dev": false,
+      "routes": [
+        { "pattern": "media-dev.serviciosmaracaibo.com", "custom_domain": true }
+      ],
       "observability": { "enabled": true },
       "r2_buckets": [
         { "binding": "MEDIA_BUCKET", "bucket_name": "maracaibo" }
@@ -40,7 +50,7 @@
       "vars": {
         "MEDIA_BUCKET_NAME": "maracaibo",
         "DEFAULT_FOLDER": "ticket_chat_preview",
-        "PUBLIC_BASE_URL": "https://chat-edge-preview.4sct2cd4rg.workers.dev",
+        "PUBLIC_BASE_URL": "https://media-dev.serviciosmaracaibo.com",
         "SM_AUTH_ME_URL": "https://api-dev.serviciosmaracaibo.com/api/auth/me",
         "AUTH_CACHE_TTL_SECONDS": "300"
       }

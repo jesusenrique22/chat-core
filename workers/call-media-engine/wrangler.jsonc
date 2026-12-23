@@ -4,6 +4,10 @@
   "account_id": "f284cf099d76922cf6981a8425350f7b",
   "main": "src/index.js",
   "compatibility_date": "2026-11-01",
+  "workers_dev": false,
+  "routes": [
+    { "pattern": "media-calls.serviciosmaracaibo.com", "custom_domain": true }
+  ],
   "observability": { "enabled": true },
   "durable_objects": {
     "bindings": [
@@ -23,6 +27,10 @@
   "env": {
     "preview": {
       "name": "chat-call-media-preview",
+      "workers_dev": false,
+      "routes": [
+        { "pattern": "media-calls-dev.serviciosmaracaibo.com", "custom_domain": true }
+      ],
       "observability": { "enabled": true },
       "durable_objects": {
         "bindings": [
