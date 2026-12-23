@@ -401,7 +401,9 @@ export default {
     if (p === '/api/integrations/tickets' || p.startsWith('/api/integrations/tickets/')) {
       const citizen = await resolveCitizen(bearerToken(request), env).catch(() => null);
       if (!citizen) return jsonResponse({ error: 'Sesión requerida' }, 401);
-      const subPath = p.replace('/api/integrations', '/integrations/chat-core') + url.search;
+      const qs = new URLSearchParams(url.search);
+      qs.set('cedula', citizen.cedula);
+      const subPath = `${p.replace('/api/integrations', '/integrations/chat-core')}?${qs.toString()}`;
       const body = request.method === 'GET' ? undefined : { ...(await request.json().catch(() => ({}))), cedula: citizen.cedula, name: citizen.name, email: citizen.email, phone: citizen.phone };
       const tk = await ticketsProxyFetch(env, subPath, { method: request.method, body });
       return jsonResponse(tk.data, tk.status);
@@ -445,7 +447,10 @@ export default {
         return jsonResponse({ success: true, conversationId: conv?.id || null, status: conv?.status || 'open', messages });
       }
 
-      const subPath = p.replace('/api/integrations', '/integrations/chat-core') + url.search;
+      const qs = new URLSearchParams(url.search);
+      qs.set('cedula', citizen.cedula);
+      qs.set('officerId', citizen.customerId || citizen.cedula);
+      const subPath = `${p.replace('/api/integrations', '/integrations/chat-core')}?${qs.toString()}`;
       const body = request.method === 'GET' ? undefined : { ...(await request.json().catch(() => ({}))), cedula: citizen.cedula, officerName: citizen.name, officerId: citizen.customerId || citizen.cedula };
       const tk = await ticketsProxyFetch(env, subPath, { method: request.method, body });
       if (p.endsWith('/support') && tk.ok) {
