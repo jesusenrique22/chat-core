@@ -45,7 +45,7 @@ function extractPoliceRole(roleInfo) {
   return best;
 }
 
-export async function resolveCitizen(rawToken, env) {
+export async function resolveCitizen(rawToken, env, opts = {}) {
   const token = asString(rawToken, { max: 4096 });
   if (!token) return null;
   const meUrl = (env.SM_AUTH_ME_URL || '').trim();
@@ -75,7 +75,8 @@ export async function resolveCitizen(rawToken, env) {
     }
     if (!res.ok) throw new Error('No se pudo validar la sesión');
     user = await res.json().catch(() => null);
-    const ttl = Math.max(60, Number(env.AUTH_CACHE_TTL_SECONDS) || 300);
+    const baseTtl = Math.max(60, Number(env.AUTH_CACHE_TTL_SECONDS) || 300);
+    const ttl = opts?.shortCache ? 60 : baseTtl;
     if (env.AUTH_CACHE_KV && user) {
       await env.AUTH_CACHE_KV.put(cacheKey, JSON.stringify({ user }), { expirationTtl: ttl }).catch(() => {});
     }

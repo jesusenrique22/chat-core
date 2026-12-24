@@ -251,6 +251,10 @@ export class RealtimeHubDO {
     if (event === 'join_sala') {
       const inst = String(data.institutionCode || '').trim().toUpperCase();
       if (!inst) return ack({ success: false, error: 'institutionCode requerido' });
+      // Un oficial POLICE solo puede unirse a sala-PM, nunca a salas de otras instituciones
+      if (meta.agent?.role === 'POLICE' && inst !== 'PM') {
+        return ack({ success: false, error: 'Sala no autorizada para este rol' });
+      }
       const room = salaRoom(inst);
       this.joinRoom(ws, room);
       ack({ success: true, salaRoom: room });
@@ -266,7 +270,14 @@ export class RealtimeHubDO {
 
     if (event === 'join_conversation' || event === 'agent_join') {
       const convId = asString(data.conversationId || data.ticketId, { max: 128 });
-      if (convId) this.joinRoom(ws, convId);
+      if (!convId) return ack({ success: false, error: 'conversationId o ticketId requerido' });
+      if (meta.agent?.scopedTicketId && convId !== meta.agent.scopedTicketId) {
+        const conv = await findConversationByTicketId(this.env.DB, meta.agent.scopedTicketId).catch(() => null);
+        if (!conv || conv.id !== convId) {
+          return ack({ success: false, error: 'Conversación fuera del alcance del token' });
+        }
+      }
+      this.joinRoom(ws, convId);
       return ack({ success: true });
     }
 

@@ -411,14 +411,44 @@ export default {
 
     // 5) Pasarela Policial `POLICE` (`/api/integrations/police/*`)
     if (p.startsWith('/api/integrations/police/')) {
-      const citizen = await resolveCitizen(bearerToken(request), env).catch(() => null);
+      const citizen = await resolveCitizen(bearerToken(request), env, { shortCache: true }).catch(() => null);
       if (!citizen) return jsonResponse({ error: 'Sesión requerida' }, 401);
       if (!citizen.isPolice) return jsonResponse({ error: 'Acceso exclusivo para funcionarios de Polimaracaibo' }, 403);
 
+      const officerId = citizen.customerId || citizen.cedula;
+      const isValidTicketId = (id) => /^[A-Za-z0-9_-]{4,64}$/.test(id);
+      const verifyOfficerCaseAccess = async (ticketId) => {
+        if (!isValidTicketId(ticketId)) return { ok: false, status: 400, error: 'ticketId inválido' };
+        const qsCheck = new URLSearchParams({ cedula: citizen.cedula, officerId });
+        const check = await ticketsProxyFetch(
+          env,
+          `/integrations/chat-core/police/cases/${encodeURIComponent(ticketId)}?${qsCheck.toString()}`,
+          { method: 'GET' },
+        );
+        if (!check.ok) {
+          return { ok: false, status: check.status === 404 ? 404 : 403, error: 'No tienes autorización sobre este caso policial' };
+        }
+        return { ok: true, data: check.data };
+      };
+
       if (p === '/api/integrations/police/agent-token' && request.method === 'GET') {
+        const requestedTicketId = (url.searchParams.get('ticketId') || '').trim();
+        let scopedTicketId = null;
+        if (requestedTicketId) {
+          const access = await verifyOfficerCaseAccess(requestedTicketId);
+          if (!access.ok) return jsonResponse({ error: access.error }, access.status);
+          scopedTicketId = requestedTicketId;
+        }
         const token = await signAgentToken(
-          { sub: citizen.customerId || citizen.cedula, name: citizen.name || 'Oficial Polimaracaibo', role: 'POLICE', cedula: citizen.cedula },
+          {
+            sub: officerId,
+            name: citizen.name || 'Oficial Polimaracaibo',
+            role: 'POLICE',
+            cedula: citizen.cedula,
+            ...(scopedTicketId ? { scopedTicketId } : {}),
+          },
           env.AGENT_TOKEN_SECRET || '',
+          2 * 3600, // 2h en lugar de 12h
         );
         return jsonResponse({ success: true, token, officerName: citizen.name || 'Polimaracaibo' });
       }
@@ -426,6 +456,8 @@ export default {
       const offCallMatch = p.match(/^\/api\/integrations\/police\/cases\/([^/]+)\/call$/);
       if (offCallMatch && request.method === 'POST') {
         const ticketId = decodeURIComponent(offCallMatch[1]);
+        const access = await verifyOfficerCaseAccess(ticketId);
+        if (!access.ok) return jsonResponse({ error: access.error }, access.status);
         const conv = await findConversationByTicketId(env.DB, ticketId, { activeOnly: true });
         if (!conv) return jsonResponse({ error: 'El caso no tiene chat activo' }, 404);
         const { row, agentToken, iceServers } = await createCallRow(env, {
@@ -433,7 +465,7 @@ export default {
           direction: 'officer_to_citizen',
           institutionCode: 'PM',
           agentName: `${citizen.name || 'Oficial'} - Polimaracaibo`,
-          agentId: citizen.customerId || citizen.cedula,
+          agentId: officerId,
           systemName: 'Polimaracaibo',
         });
         return jsonResponse({ success: true, ...toCallData(row), agentToken, iceServers }, 201);
@@ -442,6 +474,8 @@ export default {
       const offMsgMatch = p.match(/^\/api\/integrations\/police\/cases\/([^/]+)\/messages$/);
       if (offMsgMatch && request.method === 'GET') {
         const ticketId = decodeURIComponent(offMsgMatch[1]);
+        const access = await verifyOfficerCaseAccess(ticketId);
+        if (!access.ok) return jsonResponse({ error: access.error }, access.status);
         const conv = await findConversationByTicketId(env.DB, ticketId);
         const messages = conv ? await listMessagesByTicketOrConv(env.DB, { conversationId: conv.id }) : [];
         return jsonResponse({ success: true, conversationId: conv?.id || null, status: conv?.status || 'open', messages });
@@ -449,9 +483,13 @@ export default {
 
       const qs = new URLSearchParams(url.search);
       qs.set('cedula', citizen.cedula);
-      qs.set('officerId', citizen.customerId || citizen.cedula);
-      const subPath = `${p.replace('/api/integrations', '/integrations/chat-core')}?${qs.toString()}`;
-      const body = request.method === 'GET' ? undefined : { ...(await request.json().catch(() => ({}))), cedula: citizen.cedula, officerName: citizen.name, officerId: citizen.customerId || citizen.cedula };
+      qs.set('officerId', officerId);
+      const safePath = p
+        .split('/')
+        .map((seg, idx) => (idx === 0 ? '' : encodeURIComponent(decodeURIComponent(seg))))
+        .join('/');
+      const subPath = `${safePath.replace('/api/integrations', '/integrations/chat-core')}?${qs.toString()}`;
+      const body = request.method === 'GET' ? undefined : { ...(await request.json().catch(() => ({}))), cedula: citizen.cedula, officerName: citizen.name, officerId };
       const tk = await ticketsProxyFetch(env, subPath, { method: request.method, body });
       if (p.endsWith('/support') && tk.ok) {
         await emitHub(env, { ns: '/agent', rooms: ['sala-PM'], event: 'police_support_requested', data: { ...tk.data, officerName: citizen.name } });
